@@ -1,8 +1,11 @@
+import asyncio
 import base64
 import binascii
 from importlib import metadata
 import json
 import logging
+import threading
+import time
 from typing import Any, Callable
 
 try:
@@ -247,16 +250,25 @@ class NorthAuthBackend(AuthenticationBackend):
     _trusted_issuers: list[str] | None
     debug: bool
     logger: logging.Logger
+    _jwks_cache_ttl: float
+    _jwks_clients: dict[str, tuple[PyJWKClient, float]]
+    _jwks_cache_lock: threading.Lock
+    _issuer_locks: dict[str, threading.Lock]
 
     def __init__(
         self,
         trusted_issuers: list[str] | None = None,
         logger: logging.Logger | None = None,
         debug: bool = False,
+        jwks_cache_ttl: float = 300.0,
     ):
         self._trusted_issuers = trusted_issuers
         self.debug = debug
         self.logger = logger or logging.getLogger("NorthMCP.AuthBackend")
+        self._jwks_cache_ttl = jwks_cache_ttl
+        self._jwks_clients = {}
+        self._jwks_cache_lock = threading.Lock()
+        self._issuer_locks = {}
         if debug:
             self.logger.setLevel(logging.DEBUG)
         self.logger.debug("NorthAuthBackend initialized")
@@ -377,6 +389,15 @@ class NorthAuthBackend(AuthenticationBackend):
             ),
         )
 
+    async def _verify_user_id_token(
+        self, user_id_token: str | None
+    ) -> str | None:
+        if self._trusted_issuers:
+            return await asyncio.to_thread(
+                self._process_user_id_token, user_id_token
+            )
+        return self._process_user_id_token(user_id_token)
+
     async def _authenticate_x_north_headers(
         self, conn: HTTPConnection, *, require_id_token: bool = True
     ) -> tuple[AuthCredentials, BaseUser]:
@@ -392,7 +413,7 @@ class NorthAuthBackend(AuthenticationBackend):
                 raise AuthenticationError("no authentication headers present")
             token_email = None
         else:
-            token_email = self._process_user_id_token(user_id_token)
+            token_email = await self._verify_user_id_token(user_id_token)
 
         self.logger.debug("X-North authentication successful")
 
@@ -475,7 +496,9 @@ class NorthAuthBackend(AuthenticationBackend):
                 raise AuthenticationError("no authentication headers present")
             token_email = None
         else:
-            token_email = self._process_user_id_token(tokens.user_id_token)
+            token_email = await self._verify_user_id_token(
+                tokens.user_id_token
+            )
 
         email = token_email if token_email is not None else tokens.user_email
 
@@ -542,12 +565,13 @@ class NorthAuthBackend(AuthenticationBackend):
             raise AuthenticationError("Token missing issuer")
         raise AuthenticationError(f"Untrusted issuer: {issuer}")
 
-    def _verify_token_signature_from_issuer(
-        self, *, raw_token: str, issuer: str
-    ) -> None:
-        self.logger.debug(
-            "Verifying user ID token signature against trusted issuers"
-        )
+    def _get_jwks_client_locked(self, issuer: str) -> PyJWKClient:
+        now = time.monotonic()
+        if self._jwks_cache_ttl > 0:
+            cached = self._jwks_clients.get(issuer)
+            if cached is not None and now < cached[1]:
+                return cached[0]
+
         openid_config_req = urllib.request.Request(
             url=issuer.rstrip("/") + "/.well-known/openid-configuration",
             headers={"User-Agent": USER_AGENT},
@@ -560,6 +584,7 @@ class NorthAuthBackend(AuthenticationBackend):
         except (
             urllib.error.URLError,
             urllib.error.HTTPError,
+            TimeoutError,
             json.JSONDecodeError,
         ) as e:
             self.logger.error(
@@ -569,12 +594,38 @@ class NorthAuthBackend(AuthenticationBackend):
                 "Failed to verify token: unable to fetch issuer configuration"
             )
 
-        unverified_header = jwt.get_unverified_header(jwt=raw_token)
+        cache_enabled = self._jwks_cache_ttl > 0
         jwks_client = PyJWKClient(
             openid_config["jwks_uri"],
-            cache_keys=True,
+            cache_keys=cache_enabled,
+            cache_jwk_set=cache_enabled,
+            lifespan=max(1, int(self._jwks_cache_ttl)),
             headers={"User-Agent": USER_AGENT},
+            timeout=10,
         )
+        if cache_enabled:
+            self._jwks_clients[issuer] = (
+                jwks_client,
+                time.monotonic() + self._jwks_cache_ttl,
+            )
+        return jwks_client
+
+    def _get_signing_key(self, *, issuer: str, kid: str) -> Any:
+        with self._jwks_cache_lock:
+            issuer_lock = self._issuer_locks.setdefault(
+                issuer, threading.Lock()
+            )
+        with issuer_lock:
+            jwks_client = self._get_jwks_client_locked(issuer)
+            return jwks_client.get_signing_key(kid).key
+
+    def _verify_token_signature_from_issuer(
+        self, *, raw_token: str, issuer: str
+    ) -> None:
+        self.logger.debug(
+            "Verifying user ID token signature against trusted issuers"
+        )
+        unverified_header = jwt.get_unverified_header(jwt=raw_token)
         kid, algorithm = (
             unverified_header.get("kid"),
             unverified_header.get("alg", "RS256"),
@@ -582,10 +633,12 @@ class NorthAuthBackend(AuthenticationBackend):
         if not kid:
             raise AuthenticationError("Token missing key identifier")
 
+        signing_key = self._get_signing_key(issuer=issuer, kid=kid)
+
         # This will raise an exception if the signature is invalid
         jwt.decode(
             jwt=raw_token,
-            key=jwks_client.get_signing_key(kid).key,
+            key=signing_key,
             algorithms=[algorithm],
             issuer=issuer,
             options={"verify_signature": True, "verify_aud": False},
@@ -645,6 +698,7 @@ class NorthTokenVerifier(AuthProvider):
         trusted_issuers: list[str] | None = None,
         *,
         debug: bool | None = None,
+        jwks_cache_ttl: float = 300.0,
     ):
         super().__init__()
         self.trusted_issuers = trusted_issuers
@@ -659,6 +713,7 @@ class NorthTokenVerifier(AuthProvider):
             trusted_issuers=self.trusted_issuers,
             logger=self.logger,
             debug=self.debug,
+            jwks_cache_ttl=jwks_cache_ttl,
         )
 
         self.logger.info(f"NorthTokenVerifier backend: {self.backend}")
